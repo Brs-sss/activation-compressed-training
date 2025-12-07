@@ -35,6 +35,9 @@ from transformers import AutoTokenizer
 from datasets import load_dataset
 import argparse
 from typing import List, Dict, Any, Optional
+import torch
+from transformers import AutoModelForCausalLM
+from peft import PeftModel
 
 
 def normalize_answer(s):
@@ -320,20 +323,58 @@ def evaluate_dataset(samples: List[Dict[str, Any]], model, tokenizer, generate_f
 
 
 def default_generate_fn(model, tokenizer, input_text: str, max_gen_len: int) -> str:
-    """Placeholder - users should implement their own generation logic."""
-    pass
+    """Generate a short answer using greedy decoding."""
+    device = next(model.parameters()).device
+    inputs = tokenizer(
+        input_text,
+        return_tensors="pt",
+        truncation=True,
+        padding=False,
+    ).to(device)
+
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_gen_len,
+            do_sample=False,
+            temperature=0.0,
+            pad_token_id=tokenizer.eos_token_id,
+        )[0]
+
+    # Only decode newly generated tokens
+    generated = output_ids[inputs["input_ids"].shape[-1]:]
+    return tokenizer.decode(generated, skip_special_tokens=True)
+
+
+def load_model(model_path: str, adapter_path: Optional[str] = None):
+    """Load base model and optionally attach a PEFT adapter."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
+
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        torch_dtype=dtype,
+    ).to(device)
+
+    if adapter_path:
+        print(f"Loading adapter from {adapter_path}...")
+        model = PeftModel.from_pretrained(model, adapter_path).to(device)
+
+    model.eval()
+    return model
 
 
 def main():
     parser = argparse.ArgumentParser(description='End-to-end evaluation for QA datasets (TriviaQA, HotpotQA, WikiMQA)')
     parser.add_argument('--dataset', type=str, required=True, choices=['triviaqa', 'hotpotqa', 'wikimqa'],
                        help='Dataset to evaluate on')
-    parser.add_argument('--model_path', type=str, required=True, help='Path to model (or model identifier for HuggingFace)')
+    parser.add_argument('--model_path', type=str, default="TinyLlama/TinyLlama-1.1B-Chat-v1.0", help='Path to model (or model identifier for HuggingFace)')
     parser.add_argument('--tokenizer_path', type=str, default=None, help='Path to tokenizer (defaults to model_path if not provided)')
     parser.add_argument('--dataset_path', type=str, default=None, help='Path to dataset directory')
     parser.add_argument('--max_samples', type=int, default=200, help='Maximum number of samples to evaluate')
     parser.add_argument('--max_gen_len', type=int, default=10, help='Maximum generation length in tokens')
     parser.add_argument('--verbose', action='store_true', help='Print detailed output for each sample')
+    parser.add_argument('--adapter', type=str, default=None, help='Optional path to PEFT adapter to load')
     
     args = parser.parse_args()
     
@@ -341,14 +382,12 @@ def main():
     tokenizer_path = args.tokenizer_path or args.model_path
     print(f"Loading tokenizer from {tokenizer_path}...")
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
     
-    # Load model (placeholder - user should implement their own loading logic)
+    # Load model (with optional adapter)
     print(f"Loading model from {args.model_path}...")
-    print("="*70)
-    print("IMPORTANT: You need to implement model loading based on your model architecture.")
-    print("Modify the script to load your model here.")
-    print("="*70)
-    model = None
+    model = load_model(args.model_path, args.adapter)
     
     # Prepare and load dataset
     print(f"\nPreparing {args.dataset} dataset...")
