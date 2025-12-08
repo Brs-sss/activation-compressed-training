@@ -1,47 +1,67 @@
 import argparse
 import os
-import math
+from typing import Callable, Dict, Tuple
+
 import torch
-import torch.nn as nn
 from datasets import load_dataset
+from peft import LoraConfig, get_peft_model
 from transformers import (
-    AutoTokenizer,
     AutoModelForCausalLM,
+    AutoTokenizer,
     DataCollatorForLanguageModeling,
     Trainer,
     TrainingArguments,
 )
-from peft import LoraConfig, get_peft_model
 
-from compress import IdentityCompressor, CPUCompressor, KMeansCompressor, GroupCompressor, DropCompressor
+from compress import *
 from tools import replace_all
 
+# Preferred paths and splits for the two supported instruction datasets.
+DATASETS: Dict[str, Dict[str, str]] = {
+    "alpaca": {
+        "path": "yahma/alpaca-cleaned",
+        "train_split": "train[:95%]",
+        "eval_split": "train[95%:]",
+    },
+    "ultrachat": {
+        "path": "HuggingFaceH4/ultrachat_200k",
+        "train_split": "train_sft[:98%]",
+        "eval_split": "train_sft[98%:]",
+    },
+}
 
-def parse_args():
-    parser = argparse.ArgumentParser()
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="LoRA fine-tune TinyLlama intermediate (non-chat).")
     parser.add_argument(
-        "--wandb", type=str,
+        "--wandb",
+        type=str,
         default=None,
-        help="Enable Weights & Biases logging.",
+        help="Weights & Biases run name (enables logging when set).",
     )
     parser.add_argument(
-        "--model-name", type=str,
-        default="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-        help="HF model identifier to fine-tune.",
+        "--model-name",
+        type=str,
+        default="TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
+        help="HF model identifier for the base (non-chat) TinyLlama.",
     )
     parser.add_argument(
-        "--dataset-name", type=str,
-        default="yahma/alpaca-cleaned",
-        help="HF dataset to use.",
+        "--dataset",
+        type=str,
+        choices=tuple(DATASETS.keys()),
+        default="alpaca",
+        help="Which instruction dataset to use.",
     )
     parser.add_argument(
-        "--adapter-output-dir", type=str,
-        default="./tinyllama_lora_act_compressed_adapters",
-        help="Where to save LoRA adapters.",
+        "--adapter-output-dir",
+        type=str,
+        default="./lora/adapters",
+        help="Where to save the final LoRA adapters.",
     )
     parser.add_argument(
-        "--output-dir", type=str,
-        default="./tinyllama_lora_act_compressed",
+        "--output-dir",
+        type=str,
+        default="./lora",
         help="Training output directory (checkpoints, logs).",
     )
     parser.add_argument(
@@ -51,116 +71,154 @@ def parse_args():
         help="Compressor backend to use for activations.",
     )
     parser.add_argument(
-        "--per-device-train-batch-size", type=int,
+        "--per-device-train-batch-size",
+        type=int,
         default=4,
         help="Per-device train batch size.",
     )
     parser.add_argument(
-        "--per-device-eval-batch-size", type=int,
-        default=1,
+        "--per-device-eval-batch-size",
+        type=int,
+        default=4,
         help="Per-device eval batch size.",
     )
     parser.add_argument(
-        "--gradient-accumulation-steps", type=int,
+        "--gradient-accumulation-steps",
+        type=int,
         default=2,
         help="Steps to accumulate gradients before optimizer step.",
     )
     parser.add_argument(
-        "--num-train-epochs", type=float,
+        "--num-train-epochs",
+        type=float,
         default=1,
         help="Number of training epochs.",
     )
     parser.add_argument(
-        "--learning-rate", type=float,
-        default=2e-4,
+        "--learning-rate",
+        type=float,
+        default=1e-4,
         help="Learning rate.",
     )
     parser.add_argument(
-        "--weight-decay", type=float,
+        "--warmup-ratio",
+        type=float,
         default=0.01,
+        help="Warmup ratio for the scheduler.",
+    )
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.00,
         help="Weight decay.",
     )
     parser.add_argument(
-        "--logging-steps", type=int,
-        default=2,
+        "--logging-steps",
+        type=int,
+        default=1,
         help="Logging frequency in steps.",
     )
     parser.add_argument(
-        "--save-steps", type=int,
+        "--eval-steps",
+        type=int,
         default=1000,
         help="Checkpoint save frequency.",
     )
     parser.add_argument(
-        "--save-total-limit", type=int,
-        default=2,
+        "--save-steps",
+        type=int,
+        default=2000,
+        help="Checkpoint save frequency.",
+    )
+    parser.add_argument(
+        "--save-total-limit",
+        type=int,
+        default=4,
         help="Max checkpoints to keep.",
     )
     parser.add_argument(
-        "--bf16", action="store_true",
+        "--bf16",
+        action="store_true",
         help="Use bfloat16.",
     )
     parser.add_argument(
-        "--fp16", action="store_true",
+        "--fp16",
+        action="store_true",
         help="Use float16.",
+    )
+    parser.add_argument(
+        "--max-length",
+        type=int,
+        default=2048,
+        help="Max sequence length for tokenization.",
     )
     return parser.parse_args()
 
 
-def format_example(example, tokenizer, max_length=1024):
-    if "messages" in example:
-        messages = example["messages"]
-    elif "instruction" in example and "output" in example:
-        prompt = example["instruction"]
-        if example.get("input"):
-            prompt = f"{prompt}\n{example['input']}"
-        messages = [
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": example["output"]},
-        ]
+def format_alpaca(example: Dict[str, str], tokenizer, max_length: int) -> Dict[str, torch.Tensor]:
+    instruction = example["instruction"]
+    if example.get("input"):
+        prompt = f"### Instruction:\n{instruction}\n\n### Input:\n{example['input']}\n\n### Response:\n{example['output']}"
     else:
-        raise ValueError("Unsupported example format: expected ultrachat 'messages' or alpaca 'instruction/output'.")
-
-    text = tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=False,
-    )
-    tokenized = tokenizer(
-        text,
-        truncation=True,
-        max_length=max_length,
-        padding=False,
-    )
-    return tokenized
+        prompt = f"### Instruction:\n{instruction}\n\n### Response:\n{example['output']}"
+    prompt = prompt + tokenizer.eos_token
+    return tokenizer(prompt, truncation=True, max_length=max_length, padding=False)
 
 
-def main(args):
-    model_name = args.model_name
-    dataset_name = args.dataset_name
-    adapter_output_dir = args.adapter_output_dir
+def format_ultrachat(example: Dict[str, str], tokenizer, max_length: int) -> Dict[str, torch.Tensor]:
+    turns = []
+    for msg in example["messages"]:
+        role = msg.get("role", "user")
+        role = "User" if role == "user" else "Assistant"
+        turns.append(f"### {role}:\n{msg['content'].strip()}")
+    text = "\n\n".join(turns) + tokenizer.eos_token
+    return tokenizer(text, truncation=True, max_length=max_length, padding=False)
+
+
+def build_formatter(dataset_key: str) -> Callable:
+    if dataset_key == "alpaca":
+        return format_alpaca
+    if dataset_key == "ultrachat":
+        return format_ultrachat
+    raise ValueError(f"Unsupported dataset key: {dataset_key}")
+
+
+def get_splits(dataset_key: str) -> Tuple[str, str, str]:
+    cfg = DATASETS[dataset_key]
+    return cfg["path"], cfg["train_split"], cfg["eval_split"]
+
+
+def main() -> None:
+    # === basic settings ===
+    args = parse_args()
     if args.bf16 and args.fp16:
         raise ValueError("Choose only one of bf16 or fp16.")
-    model_dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
+
     if args.wandb:
-        os.environ.setdefault("WANDB_PROJECT", "tinyllama-lora-act-compressed")
+        os.environ.setdefault("WANDB_PROJECT", "tinyllama-intermediate-lora")
         os.environ.setdefault("WANDB_WATCH", "false")
 
-    # ---------------- tokenizer ----------------
-    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
+
+    # === data preparation ===
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name, use_fast=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    # ---------------- dataset (small subset for a quick run) ----------------
-    train_raw = load_dataset(dataset_name, split="train[:90%]")
-    eval_raw = load_dataset(dataset_name, split="train[5%:]")
+    dataset_path, train_split, eval_split = get_splits(args.dataset)
+    formatter = build_formatter(args.dataset)
+
+    train_raw = load_dataset(dataset_path, split=train_split)
+    eval_raw = load_dataset(dataset_path, split=eval_split)
 
     train_ds = train_raw.map(
-        lambda ex: format_example(ex, tokenizer),
+        lambda ex: formatter(ex, tokenizer, args.max_length),
         remove_columns=train_raw.column_names,
     )
     eval_ds = eval_raw.map(
-        lambda ex: format_example(ex, tokenizer),
+        lambda ex: formatter(ex, tokenizer, args.max_length),
         remove_columns=eval_raw.column_names,
     )
 
@@ -169,14 +227,17 @@ def main(args):
         mlm=False,
     )
 
-    # ---------------- model ----------------
+    # === model: loading ===
     model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        dtype=model_dtype,
-        attn_implementation="eager"
-    ).cuda()
+        args.model_name,
+        dtype=dtype,
+        attn_implementation="eager",
+        device_map="auto" if device == "cuda" else None,
+    )
+    if device != "cuda":
+        model = model.to(device)
 
-    # 3.1: replace base linear layers so that their activations are compressed
+    # === model: compress ===
     if args.compressor is not None:
         import modules
         compressor_map = {
@@ -192,26 +253,21 @@ def main(args):
 
         replace_all(model)
 
-    # 3.2: attach LoRA on the same modules
-    NAMES_TO_WRAP = {
-        "q_proj", "k_proj", "v_proj", "o_proj",
-        "gate_proj", "up_proj", "down_proj",
-    }
+    # === model: lora ===
+    target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     lora_config = LoraConfig(
-        r=4,
+        r=8,
         lora_alpha=16,
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=list(NAMES_TO_WRAP),
+        target_modules=target_modules,
     )
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
-
-    # for gradient checkpointing compatibility
     model.config.use_cache = False
 
-    # ---------------- training args ----------------
+    # === training ===
     training_args = TrainingArguments(
         output_dir=args.output_dir,
         per_device_train_batch_size=args.per_device_train_batch_size,
@@ -219,9 +275,12 @@ def main(args):
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         num_train_epochs=args.num_train_epochs,
         learning_rate=args.learning_rate,
+        warmup_ratio=args.warmup_ratio,
+        lr_scheduler_type="cosine",
         weight_decay=args.weight_decay,
         logging_steps=args.logging_steps,
-        eval_strategy="no",
+        eval_strategy="steps",
+        eval_steps=args.eval_steps,
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         bf16=args.bf16,
@@ -230,26 +289,6 @@ def main(args):
         run_name=args.wandb if args.wandb else None,
     )
 
-    # ---------------- metrics: CE + perplexity ----------------
-    def compute_metrics(eval_pred):
-        logits, labels = eval_pred
-        logits = torch.tensor(logits)
-        labels = torch.tensor(labels)
-
-        shift_logits = logits[..., :-1, :].contiguous()
-        shift_labels = labels[..., 1:].contiguous()
-
-        loss_fct = torch.nn.CrossEntropyLoss(ignore_index=-100)
-        loss = loss_fct(
-            shift_logits.view(-1, shift_logits.size(-1)),
-            shift_labels.view(-1),
-        )
-        ppl = math.exp(loss.item())
-        return {
-            "eval_loss_ce": loss.item(),
-            "eval_perplexity": ppl,
-        }
-
     trainer = Trainer(
         model=model,
         tokenizer=tokenizer,
@@ -257,21 +296,17 @@ def main(args):
         train_dataset=train_ds,
         eval_dataset=eval_ds,
         data_collator=data_collator,
-        compute_metrics=compute_metrics,
     )
 
     trainer.train()
-    
-    # save only the LoRA adapters (lightweight)
-    os.makedirs(adapter_output_dir, exist_ok=True)
-    model.save_pretrained(adapter_output_dir)
-    print(f"Saved LoRA adapters to {adapter_output_dir}")
 
-    # evaluation
+    os.makedirs(args.adapter_output_dir, exist_ok=True)
+    model.save_pretrained(args.adapter_output_dir)
+    print(f"Saved LoRA adapters to {args.adapter_output_dir}")
+
     metrics = trainer.evaluate()
     print("Final eval metrics:", metrics)
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    main(args)
+    main()

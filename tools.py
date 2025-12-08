@@ -15,13 +15,12 @@ def copy_parameters(tar, src):
             tar_param = getattr(tar_param, name)
         assert (tar_param is None) == (src_param is None), \
         f"Incompatible value assignment for {param_name}"
-        # print(name, tar_param.dtype, src_param.dtype)
-        tar_param = tar_param.to(device=src_param.device, dtype=src_param.dtype)
-        # print(name, tar_param.dtype, src_param.dtype)
-        if tar_param is not None:
-            tar_param.data.copy_(src_param.data)
+        if tar_param is None:
+            continue
 
-        # print(name, tar_param.dtype, src_param.dtype)
+        # Move the target parameter storage to the source device/dtype, then copy weights.
+        tar_param.data = tar_param.data.to(device=src_param.device, dtype=src_param.dtype)
+        tar_param.data.copy_(src_param.data)
         assert tar_param.dtype == src_param.dtype
 
 
