@@ -174,7 +174,7 @@ def prepare_hotpotqa_dataset(base_dir: str = "datasets", split: str = 'test'):
     os.makedirs(questions_dir, exist_ok=True)
     os.makedirs(answers_dir, exist_ok=True)
     
-    samples_hf = load_dataset('THUDM/LongBench', 'hotpotqa', split=split)
+    samples_hf = load_dataset('THUDM/LongBench', 'hotpotqa', split=split, trust_remote_code=True)
     sample_indices = []
     
     for i, sample in tqdm(enumerate(samples_hf), desc="Saving HotpotQA samples"):
@@ -210,7 +210,7 @@ def prepare_wikimqa_dataset(base_dir: str = "datasets", split: str = 'test'):
     os.makedirs(answers_dir, exist_ok=True)
     
     try:
-        samples_hf = load_dataset('THUDM/LongBench', '2wikimqa', split=split)
+        samples_hf = load_dataset('THUDM/LongBench', '2wikimqa', split=split, trust_remote_code=True)
         sample_indices = []
         
         for i, sample in tqdm(enumerate(samples_hf), desc="Saving WikiMQA samples"):
@@ -337,7 +337,7 @@ def default_generate_fn(model, tokenizer, input_text: str, max_gen_len: int) -> 
             **inputs,
             max_new_tokens=max_gen_len,
             do_sample=False,
-            temperature=0.0,
+            temperature=0.7,
             pad_token_id=tokenizer.eos_token_id,
         )[0]
 
@@ -353,7 +353,7 @@ def load_model(model_path: str, adapter_path: Optional[str] = None):
 
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
-        torch_dtype=dtype,
+        dtype=dtype,
     ).to(device)
 
     if adapter_path:
@@ -427,7 +427,8 @@ def main():
     
     # Save results to CSV
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_file = f"results_{args.dataset}_{timestamp}.csv"
+    adapter = os.path.basename(os.path.normpath(args.adapter)) if args.adapter else "base"
+    csv_file = f"results_{adapter}_{args.dataset}_{timestamp}.csv"
     
     with open(csv_file, 'w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=['question', 'ground_truth', 'prediction', 'score'])
